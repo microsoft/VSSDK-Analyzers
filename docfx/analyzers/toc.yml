@@ -25,5 +25,5 @@ items:
   href: VSSDK012.md
 - name: VSSDK013 Avoid APIs outside the Visual Studio SDK surface
   href: VSSDK013.md
-- name: VSSDK015 Avoid unsupported reflection on Visual Studio APIs
-  href: VSSDK015.md
+- name: VSSDK014 Avoid unsupported reflection on Visual Studio APIs
+  href: VSSDK014.md

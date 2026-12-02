@@ -16,4 +16,4 @@ VSSDK009 | Reliability | Error | VSSDK009UseUIThreadVsTaskRunContextAnalyzer
 VSSDK010 | Performance | Warning | VSSDK010RemoveUnnecessaryProvideAutoLoadAttributeAnalyzer
 VSSDK012 | Performance | Info | VSSDK012UseLatestVisualStudioServicesVersionAnalyzer
 VSSDK013 | Reliability | Warning | VisualStudioSdkSurfaceAnalyzer
-VSSDK015 | Reliability | Warning | VisualStudioSdkSurfaceAnalyzer
+VSSDK014 | Reliability | Warning | VisualStudioSdkSurfaceAnalyzer

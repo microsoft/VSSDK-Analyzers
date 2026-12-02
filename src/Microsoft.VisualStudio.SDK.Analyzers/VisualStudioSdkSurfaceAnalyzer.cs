@@ -29,7 +29,7 @@ public sealed class VisualStudioSdkSurfaceAnalyzer : DiagnosticAnalyzer
     /// <summary>
     /// The diagnostic ID for unsupported reflection on Visual Studio APIs.
     /// </summary>
-    public const string ReflectionTypeNameId = "VSSDK015";
+    public const string ReflectionTypeNameId = "VSSDK014";
 
     private const string SurfaceMetadataKey = "build_metadata.AdditionalFiles.VsSdkSurface";
 
@@ -77,12 +77,15 @@ public sealed class VisualStudioSdkSurfaceAnalyzer : DiagnosticAnalyzer
                 return;
             }
 
+            INamedTypeSymbol? typeSymbol = start.Compilation.GetTypeByMetadataName("System.Type");
+            INamedTypeSymbol? assemblySymbol = start.Compilation.GetTypeByMetadataName("System.Reflection.Assembly");
+            INamedTypeSymbol? bindingFlagsSymbol = start.Compilation.GetTypeByMetadataName("System.Reflection.BindingFlags");
             start.RegisterSyntaxNodeAction(
                 syntaxContext => AnalyzeName(syntaxContext, allowedAssemblies),
                 SyntaxKind.IdentifierName,
                 SyntaxKind.GenericName);
             start.RegisterOperationAction(
-                operationContext => AnalyzeInvocation((IInvocationOperation)operationContext.Operation, operationContext, allowedAssemblies),
+                operationContext => AnalyzeInvocation((IInvocationOperation)operationContext.Operation, operationContext, allowedAssemblies, typeSymbol, assemblySymbol, bindingFlagsSymbol),
                 OperationKind.Invocation);
         });
     }
@@ -132,8 +135,7 @@ public sealed class VisualStudioSdkSurfaceAnalyzer : DiagnosticAnalyzer
         }
 
         IAssemblySymbol? containingAssembly = symbol?.ContainingAssembly;
-        if (symbol is null ||
-            symbol is INamespaceSymbol ||
+        if (symbol is null or INamespaceSymbol ||
             containingAssembly is null ||
             SymbolEqualityComparer.Default.Equals(containingAssembly, context.Compilation.Assembly) ||
             !IsVisualStudioNamespace(symbol.ContainingNamespace) ||
@@ -151,34 +153,47 @@ public sealed class VisualStudioSdkSurfaceAnalyzer : DiagnosticAnalyzer
 
     private static bool IsVisualStudioNamespace(INamespaceSymbol containingNamespace)
     {
-        string namespaceName = containingNamespace.ToDisplayString();
-        return namespaceName.Equals("Microsoft.VisualStudio", StringComparison.Ordinal) ||
-            namespaceName.StartsWith("Microsoft.VisualStudio.", StringComparison.Ordinal);
+        for (INamespaceSymbol? current = containingNamespace; current is { IsGlobalNamespace: false }; current = current.ContainingNamespace)
+        {
+            if (current.Name == "VisualStudio" &&
+                current.ContainingNamespace is { Name: "Microsoft", ContainingNamespace.IsGlobalNamespace: true })
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void AnalyzeInvocation(
         IInvocationOperation invocation,
         OperationAnalysisContext context,
-        ImmutableHashSet<string> allowedAssemblies)
+        ImmutableHashSet<string> allowedAssemblies,
+        INamedTypeSymbol? typeSymbol,
+        INamedTypeSymbol? assemblySymbol,
+        INamedTypeSymbol? bindingFlagsSymbol)
     {
         IMethodSymbol method = invocation.TargetMethod;
         if (TryGetFirstStringArgument(invocation, out IArgumentOperation? stringArgument, out string? stringValue))
         {
-            if (IsTypeNameLookup(method))
+            if (IsTypeNameLookup(method, typeSymbol, assemblySymbol))
             {
-                if (NamesTypeOutsideSurface(stringValue, context.Compilation, allowedAssemblies))
+                bool ignoreCase = invocation.Arguments.Any(argument =>
+                    argument.Parameter?.Name == "ignoreCase" &&
+                    argument.Value.ConstantValue is { HasValue: true, Value: true });
+                if (NamesTypeOutsideSurface(stringValue, context.Compilation, allowedAssemblies, ignoreCase))
                 {
                     context.ReportDiagnostic(Diagnostic.Create(ReflectionDescriptor, stringArgument.Value.Syntax.GetLocation(), stringValue));
                 }
             }
-            else if (IsAssemblyLoad(method) && NamesAssemblyOutsideSurface(stringValue, allowedAssemblies))
+            else if (IsAssemblyLoad(method, assemblySymbol) && NamesAssemblyOutsideSurface(stringValue, allowedAssemblies))
             {
                 context.ReportDiagnostic(Diagnostic.Create(ReflectionDescriptor, stringArgument.Value.Syntax.GetLocation(), stringValue));
             }
         }
 
-        if (!IsReflectionMemberLookup(method) ||
-            !HasNonPublicFlag(invocation) ||
+        if (!IsReflectionMemberLookup(method, typeSymbol) ||
+            !HasNonPublicFlag(invocation, bindingFlagsSymbol) ||
             !TryGetReflectedType(invocation.Instance, out ITypeSymbol? reflectedType) ||
             !IsVisualStudioSdkType(reflectedType, context.Compilation.Assembly, allowedAssemblies))
         {
@@ -209,22 +224,22 @@ public sealed class VisualStudioSdkSurfaceAnalyzer : DiagnosticAnalyzer
         return false;
     }
 
-    private static bool IsTypeNameLookup(IMethodSymbol method)
+    private static bool IsTypeNameLookup(IMethodSymbol method, INamedTypeSymbol? typeSymbol, INamedTypeSymbol? assemblySymbol)
     {
-        string containingType = method.ContainingType.ToDisplayString();
-        return (containingType == "System.Type" && method.Name == "GetType") ||
-            (containingType == "System.Reflection.Assembly" && method.Name == "GetType");
+        return method.Name == "GetType" &&
+            (SymbolEqualityComparer.Default.Equals(method.ContainingType, typeSymbol) ||
+             SymbolEqualityComparer.Default.Equals(method.ContainingType, assemblySymbol));
     }
 
-    private static bool IsAssemblyLoad(IMethodSymbol method)
+    private static bool IsAssemblyLoad(IMethodSymbol method, INamedTypeSymbol? assemblySymbol)
     {
-        return method.ContainingType.ToDisplayString() == "System.Reflection.Assembly" &&
+        return SymbolEqualityComparer.Default.Equals(method.ContainingType, assemblySymbol) &&
             method.Name.StartsWith("Load", StringComparison.Ordinal);
     }
 
-    private static bool IsReflectionMemberLookup(IMethodSymbol method)
+    private static bool IsReflectionMemberLookup(IMethodSymbol method, INamedTypeSymbol? typeSymbol)
     {
-        if (method.ContainingType.ToDisplayString() != "System.Type")
+        if (!SymbolEqualityComparer.Default.Equals(method.ContainingType, typeSymbol))
         {
             return false;
         }
@@ -234,11 +249,11 @@ public sealed class VisualStudioSdkSurfaceAnalyzer : DiagnosticAnalyzer
             "GetEvent" or "GetEvents" or "GetNestedType" or "GetNestedTypes" or "FindMembers" or "InvokeMember";
     }
 
-    private static bool HasNonPublicFlag(IInvocationOperation invocation)
+    private static bool HasNonPublicFlag(IInvocationOperation invocation, INamedTypeSymbol? bindingFlagsSymbol)
     {
         foreach (IArgumentOperation argument in invocation.Arguments)
         {
-            if (argument.Parameter?.Type.ToDisplayString() != "System.Reflection.BindingFlags")
+            if (bindingFlagsSymbol is null || !SymbolEqualityComparer.Default.Equals(argument.Parameter?.Type, bindingFlagsSymbol))
             {
                 continue;
             }
@@ -279,32 +294,44 @@ public sealed class VisualStudioSdkSurfaceAnalyzer : DiagnosticAnalyzer
         return type is INamedTypeSymbol &&
             type.ContainingAssembly is IAssemblySymbol containingAssembly &&
             !SymbolEqualityComparer.Default.Equals(containingAssembly, sourceAssembly) &&
-            IsVisualStudioNamespace(type.ContainingNamespace) &&
             allowedAssemblies.Contains(containingAssembly.Identity.Name);
     }
 
     private static bool NamesTypeOutsideSurface(
         string value,
         Compilation compilation,
-        ImmutableHashSet<string> allowedAssemblies)
+        ImmutableHashSet<string> allowedAssemblies,
+        bool ignoreCase)
     {
         int assemblySeparator = FindTopLevelComma(value);
         string typeName = (assemblySeparator < 0 ? value : value.Substring(0, assemblySeparator)).Trim();
         int argumentsStart = typeName.IndexOf('[');
         int typeNameEnd = typeName.IndexOfAny(new[] { '[', '*', '&' });
         string metadataName = typeNameEnd < 0 ? typeName : typeName.Substring(0, typeNameEnd);
-        if (metadataName.StartsWith("Microsoft.VisualStudio.", StringComparison.Ordinal))
+        bool isVisualStudioType = metadataName.StartsWith(
+            "Microsoft.VisualStudio.",
+            ignoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        if (assemblySeparator >= 0)
         {
-            if (assemblySeparator >= 0)
+            string assemblyDisplayName = value.Substring(assemblySeparator + 1).Trim();
+            string assemblyName = assemblyDisplayName.Split(',')[0].Trim();
+            if ((isVisualStudioType || IsVisualStudioAssembly(assemblyName)) &&
+                !string.Equals(assemblyName, compilation.Assembly.Identity.Name, StringComparison.OrdinalIgnoreCase) &&
+                !allowedAssemblies.Contains(assemblyName))
             {
-                string assemblyDisplayName = value.Substring(assemblySeparator + 1).Trim();
-                string assemblyName = assemblyDisplayName.Split(',')[0].Trim();
-                if (!allowedAssemblies.Contains(assemblyName))
-                {
-                    return true;
-                }
+                return true;
             }
-            else if (compilation.GetTypeByMetadataName(metadataName) is INamedTypeSymbol type &&
+        }
+        else if (isVisualStudioType)
+        {
+            INamedTypeSymbol? type = compilation.GetTypeByMetadataName(metadataName);
+            if (type is null && ignoreCase)
+            {
+                type = GetTypeByMetadataNameIgnoringCase(compilation, metadataName);
+            }
+
+            if (type is not null &&
+                !SymbolEqualityComparer.Default.Equals(type.ContainingAssembly, compilation.Assembly) &&
                 !allowedAssemblies.Contains(type.ContainingAssembly.Identity.Name))
             {
                 return true;
@@ -327,7 +354,7 @@ public sealed class VisualStudioSdkSurfaceAnalyzer : DiagnosticAnalyzer
                         argument = argument.Substring(1, argument.Length - 2);
                     }
 
-                    if (NamesTypeOutsideSurface(argument, compilation, allowedAssemblies))
+                    if (NamesTypeOutsideSurface(argument, compilation, allowedAssemblies, ignoreCase))
                     {
                         return true;
                     }
@@ -338,6 +365,47 @@ public sealed class VisualStudioSdkSurfaceAnalyzer : DiagnosticAnalyzer
         }
 
         return false;
+    }
+
+    private static INamedTypeSymbol? GetTypeByMetadataNameIgnoringCase(Compilation compilation, string metadataName)
+    {
+        string[] nestedNames = metadataName.Split('+');
+        int lastDot = nestedNames[0].LastIndexOf('.');
+        string[] namespaceNames = lastDot < 0 ? Array.Empty<string>() : nestedNames[0].Substring(0, lastDot).Split('.');
+        nestedNames[0] = nestedNames[0].Substring(lastDot + 1);
+        INamedTypeSymbol? result = null;
+        foreach (IAssemblySymbol assembly in compilation.SourceModule.ReferencedAssemblySymbols.Add(compilation.Assembly))
+        {
+            System.Collections.Generic.IEnumerable<INamespaceSymbol> namespaces = new[] { assembly.GlobalNamespace };
+            foreach (string namespaceName in namespaceNames)
+            {
+                namespaces = namespaces.SelectMany(n => n.GetNamespaceMembers())
+                    .Where(n => string.Equals(n.Name, namespaceName, StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+            }
+
+            System.Collections.Generic.IEnumerable<INamedTypeSymbol> types = namespaces.SelectMany(n => n.GetTypeMembers())
+                .Where(t => string.Equals(t.MetadataName, nestedNames[0], StringComparison.OrdinalIgnoreCase));
+            for (int i = 1; i < nestedNames.Length; i++)
+            {
+                string nestedName = nestedNames[i];
+                types = types.SelectMany(t => t.GetTypeMembers())
+                    .Where(t => string.Equals(t.MetadataName, nestedName, StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+            }
+
+            foreach (INamedTypeSymbol type in types)
+            {
+                if (result is not null && !SymbolEqualityComparer.Default.Equals(result, type))
+                {
+                    return null;
+                }
+
+                result = type;
+            }
+        }
+
+        return result;
     }
 
     private static int FindClosingBracket(string value, int openingBracket)
@@ -391,20 +459,28 @@ public sealed class VisualStudioSdkSurfaceAnalyzer : DiagnosticAnalyzer
     private static bool NamesAssemblyOutsideSurface(string value, ImmutableHashSet<string> allowedAssemblies)
     {
         string assemblyName = value.Trim();
-        if (assemblyName.IndexOfAny(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }) >= 0 ||
-            assemblyName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
-            assemblyName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-        {
-            assemblyName = Path.GetFileNameWithoutExtension(assemblyName);
-        }
-
         int identitySeparator = assemblyName.IndexOf(',');
         if (identitySeparator >= 0)
         {
             assemblyName = assemblyName.Substring(0, identitySeparator).Trim();
         }
 
-        return assemblyName.StartsWith("Microsoft.VisualStudio.", StringComparison.Ordinal) &&
+        int separator = assemblyName.LastIndexOfAny(new[] { '\\', '/' });
+        if (separator >= 0)
+        {
+            assemblyName = assemblyName.Substring(separator + 1);
+        }
+
+        if (assemblyName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+            assemblyName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            assemblyName = Path.GetFileNameWithoutExtension(assemblyName);
+        }
+
+        return IsVisualStudioAssembly(assemblyName) &&
             !allowedAssemblies.Contains(assemblyName);
     }
+
+    private static bool IsVisualStudioAssembly(string assemblyName) =>
+        assemblyName.StartsWith("Microsoft.VisualStudio.", StringComparison.OrdinalIgnoreCase);
 }
