@@ -186,7 +186,7 @@ public sealed class VisualStudioSdkSurfaceAnalyzer : DiagnosticAnalyzer
                     context.ReportDiagnostic(Diagnostic.Create(ReflectionDescriptor, stringArgument.Value.Syntax.GetLocation(), stringValue));
                 }
             }
-            else if (IsAssemblyLoad(method, assemblySymbol) && NamesAssemblyOutsideSurface(stringValue, allowedAssemblies))
+            else if (IsAssemblyLoad(method, assemblySymbol) && NamesAssemblyOutsideSurface(stringValue, method.Name, context.Compilation.Assembly, allowedAssemblies))
             {
                 context.ReportDiagnostic(Diagnostic.Create(ReflectionDescriptor, stringArgument.Value.Syntax.GetLocation(), stringValue));
             }
@@ -456,10 +456,11 @@ public sealed class VisualStudioSdkSurfaceAnalyzer : DiagnosticAnalyzer
         return -1;
     }
 
-    private static bool NamesAssemblyOutsideSurface(string value, ImmutableHashSet<string> allowedAssemblies)
+    private static bool NamesAssemblyOutsideSurface(string value, string methodName, IAssemblySymbol sourceAssembly, ImmutableHashSet<string> allowedAssemblies)
     {
         string assemblyName = value.Trim();
-        int identitySeparator = assemblyName.IndexOf(',');
+        bool isPath = methodName.EndsWith("From", StringComparison.Ordinal) || methodName == "LoadFile";
+        int identitySeparator = isPath ? -1 : assemblyName.IndexOf(',');
         if (identitySeparator >= 0)
         {
             assemblyName = assemblyName.Substring(0, identitySeparator).Trim();
@@ -478,6 +479,7 @@ public sealed class VisualStudioSdkSurfaceAnalyzer : DiagnosticAnalyzer
         }
 
         return IsVisualStudioAssembly(assemblyName) &&
+            !string.Equals(assemblyName, sourceAssembly.Identity.Name, StringComparison.OrdinalIgnoreCase) &&
             !allowedAssemblies.Contains(assemblyName);
     }
 

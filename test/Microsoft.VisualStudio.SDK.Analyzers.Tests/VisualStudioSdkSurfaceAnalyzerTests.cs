@@ -338,6 +338,8 @@ public class VisualStudioSdkSurfaceAnalyzerTests
     [Arguments("LoadFrom", "/VisualStudio/MICROSOFT.VISUALSTUDIO.PRIVATE.DLL")]
     [Arguments("LoadFile", @"C:\VisualStudio\MICROSOFT.VISUALSTUDIO.PRIVATE.DLL")]
     [Arguments("LoadFile", "/VisualStudio/microsoft.visualstudio.private.dll")]
+    [Arguments("LoadFrom", @"C:\VS, Preview\Microsoft.VisualStudio.Private.dll")]
+    [Arguments("LoadFile", "/VS, Preview/Microsoft.VisualStudio.Private.dll")]
     public async Task AssemblyLoadOutsideSurfaceProducesDiagnosticAsync(string method, string assemblyName)
     {
         var test = new Verify.Test
@@ -382,6 +384,27 @@ public class VisualStudioSdkSurfaceAnalyzerTests
         };
         AddSurface(test, typeof(Package).Assembly.GetName().Name!.ToUpperInvariant());
 
+        await test.RunAsync();
+    }
+
+    [Test]
+    [Arguments("Load", "Microsoft.VisualStudio.MyExtension")]
+    [Arguments("Load", "microsoft.visualstudio.myextension, Version=1.0.0.0")]
+    [Arguments("LoadFrom", @"C:\VS, Preview\Microsoft.VisualStudio.MyExtension.dll")]
+    public async Task AssemblyLoadOfSourceAssemblyProducesNoDiagnosticAsync(string method, string assemblyName)
+    {
+        var test = new Verify.Test
+        {
+            TestCode = /* lang=c#-test */ $$"""
+                using System.Reflection;
+                class Test
+                {
+                    Assembly? Assembly = Assembly.{{method}}(@"{{assemblyName}}");
+                }
+                """,
+        };
+        test.SolutionTransforms.Add((solution, projectId) => solution.WithProjectAssemblyName(projectId, "Microsoft.VisualStudio.MyExtension"));
+        AddSurface(test, typeof(Package).Assembly.GetName().Name!);
         await test.RunAsync();
     }
 
